@@ -122,6 +122,14 @@ Ye `server.py` ke andar hi jude hain (kul 24 tools). Server ki env settings me y
 - **Delete / public karna / server badalne wale raw call → hamesha `confirm=true`, yaani Claude pehle poochega.**
 - Token kabhi chat me mat bhejo, sirf server ki secret env settings me daalo.
 
+### Hard rule: GitHub par kabhi "Claude" nahi dikhega (har repo, har project)
+`git_identity.py` ye rule code me force karta hai, chahe kisi bhi repo par kaam ho:
+- Har commit (`github_put_file`, `/contents/`, `/git/commits`, tags) ka **author aur committer = aapka account** (`v72727835-bit`, `247984218+v72727835-bit@users.noreply.github.com`). Env `GIT_AUTHOR_LOGIN` / `GIT_AUTHOR_ID` se badal sakte ho.
+- Commit message, PR title/body, issue/comment, merge message se ye lines **hata di jati hain**: `Co-Authored-By: ...Claude/Anthropic`, `Claude-Session:`, `Generated with Claude Code`, `claude.ai/code/session...`. Agar message sirf wahi tha to write refuse ho jata hai.
+- Merge (`github_merge_pull_request` ya `github_api` PUT `/pulls/N/merge`) hamesha explicit saaf title/message ke saath hota hai, taki GitHub khud Claude co-author na jode.
+- Tests: `tests/test_git_identity.py`.
+- Naye git-writing tool bhi `_gh()` se jaate hain, isliye apne aap covered hain.
+
 ## 4. Browser agent cloud me
 `Dockerfile.browser` se Render par chalta hai (`render.yaml` me dusri service). `TRANSPORT=http` aur ek secret `MCP_PATH` zaroori hai.
 - Login: apne browser me "Cookie-Editor" extension se site ki cookies Export (JSON) karo, aur Claude ko bolo "ye cookies import karo". `browser_clear_cookies` se logout.
