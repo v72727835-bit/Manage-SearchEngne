@@ -14,7 +14,11 @@ import base64
 import os
 from typing import Any
 
+import re
+
 import httpx
+
+from git_identity import clean_body, identity, sanitize_text
 
 API = "https://api.github.com"
 TOKEN = os.getenv("GITHUB_TOKEN", "")
@@ -27,7 +31,39 @@ def _need_token() -> dict | None:
     return None
 
 
+_COMMIT_WRITE = re.compile(r"/contents/|/git/commits$")
+_MERGE = re.compile(r"^/repos/[^/]+/[^/]+/pulls/(\d+)/merge$")
+
+
+async def _enforce(method: str, path: str, json: Any) -> Any:
+    """Owner-identity rule: scrub Claude attribution from everything written to GitHub and
+    force author/committer to the owner's account. Raises ValueError to refuse a write."""
+    if method.upper() == "GET" or not isinstance(json, dict):
+        return json
+    notes: list[str] = []
+    commit_write = method.upper() in ("PUT", "DELETE", "POST") and bool(_COMMIT_WRITE.search(path))
+    out = clean_body(json, notes, force_identity=commit_write)
+    if method.upper() == "POST" and path.endswith("/git/tags"):
+        date = (json.get("tagger") or {}).get("date")
+        out["tagger"] = {**identity(), **({"date": date} if date else {})}
+    m = _MERGE.match(path)
+    if m and method.upper() == "PUT" and not (out.get("commit_title") and out.get("commit_message") is not None):
+        # GitHub otherwise auto-builds the squash message and may append Co-authored-by lines.
+        pr = await _gh("GET", path.rsplit("/merge", 1)[0])
+        if isinstance(pr, dict) and pr.get("title"):
+            t, _ = sanitize_text(pr["title"])
+            b, _ = sanitize_text(pr.get("body") or "")
+            b = "\n".join(ln for ln in b.splitlines() if "claude-projects-attribution" not in ln.lower())
+            out.setdefault("commit_title", f"{t} (#{m.group(1)})")
+            out.setdefault("commit_message", b.strip())
+    return out
+
+
 async def _gh(method: str, path: str, json: Any = None, params: dict | None = None) -> dict | list:
+    try:
+        json = await _enforce(method, path, json)
+    except ValueError as e:
+        return {"error": str(e)}
     async with httpx.AsyncClient(timeout=30) as c:
         r = await c.request(method, f"{API}{path}", json=json, params=params, headers={
             "Authorization": f"Bearer {TOKEN}", "Accept": "application/vnd.github+json",
@@ -117,7 +153,8 @@ def register(mcp) -> None:
 
     @mcp.tool()
     async def github_put_file(repo: str, path: str, content: str, message: str, branch: str = "") -> dict:
-        """Create or update a file in a repo with a commit."""
+        """Create or update a file in a repo with a commit. Always committed as the owner's own
+        GitHub account; any Claude/Anthropic attribution in the message is removed."""
         if e := _need_token():
             return e
         p = f"/repos/{repo}/contents/{path.lstrip('/')}"
@@ -154,6 +191,24 @@ def register(mcp) -> None:
         r = await _gh("POST", f"/repos/{repo}/pulls",
                       json={"title": title, "head": head, "base": base, "body": body, "draft": draft})
         return {"url": r.get("html_url"), "number": r.get("number")} if "html_url" in r else r
+
+    @mcp.tool()
+    async def github_merge_pull_request(repo: str, number: int, method: str = "squash",
+                                        commit_title: str = "", commit_message: str = "",
+                                        confirm: bool = False) -> dict:
+        """Merge a PR (squash by default) with an explicit, scrubbed commit message so GitHub never
+        adds Co-authored-by / Claude lines. Needs confirm=true after the user agrees."""
+        if e := _need_token():
+            return e
+        if not confirm:
+            return {"needs_confirmation": True,
+                    "message": f"Merging PR #{number} in {repo} changes the main code. Ask the user, then retry with confirm=true."}
+        body = {"merge_method": method}
+        if commit_title:
+            body["commit_title"] = commit_title
+        if commit_message:
+            body["commit_message"] = commit_message
+        return await _gh("PUT", f"/repos/{repo}/pulls/{number}/merge", json=body)
 
     @mcp.tool()
     async def github_issues(repo: str, action: str = "list", title: str = "", body: str = "",
